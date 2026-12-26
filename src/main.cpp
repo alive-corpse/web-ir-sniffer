@@ -319,6 +319,7 @@ footer a{color:#8ab4f8;text-decoration:none}
     <button title="Copy all" onclick="copyAll()"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg></button>
     <button title="Download file" onclick="downloadFile()"><svg viewBox="0 0 24 24"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 20h14"/></svg></button>
     <button title="Clear list" onclick="clearList()"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6.5 7l1 13h9l1-13M10 11v6M14 11v6"/></svg></button>
+    <button title="Delete codes without comments" onclick="clearNoCmt()"><svg viewBox="0 0 24 24"><path d="M4 5h16l-6.5 7.5V19l-3 2v-8.5z"/></svg></button>
     <button title="Change WiFi" onclick="resetWifi()"><svg viewBox="0 0 24 24"><path d="M2.5 9.5a14 14 0 0 1 19 0M5.5 13a9.5 9.5 0 0 1 13 0M8.5 16.5a5 5 0 0 1 7 0"/><circle cx="12" cy="19.5" r="1"/></svg></button>
   </div>
   <div class="checks">
@@ -420,10 +421,10 @@ async function saveOrder(){
   try{await fetch('/reorder',{method:'POST',body:new URLSearchParams({order:ids.join(',')})});lastJson='';toast('Order saved');}catch(e){}
 }
 function mdEsc(s){return String(s).replace(/\|/g,'\\|');}
-function fmtRow(c){return '| '+fmtTime(c)+' | '+c.p+' | '+c.b+' | '+c.v+' | '+mdEsc(c.c||'')+' |';}
+function fmtRow(c){return '| '+c.p+' | '+c.b+' | '+c.v+' | '+mdEsc(c.c||'')+' |';}
 async function copyAll(){
   if(!lastData||!lastData.codes.length){toast('Empty list');return;}
-  var lines=['# IR Sniffer export','','| Time | Protocol | Bits | Value | Comment |','| --- | --- | --- | --- | --- |'];
+  var lines=['# IR Sniffer export','','| Protocol | Bits | Value | Comment |','| --- | --- | --- | --- |'];
   for(var i=0;i<lastData.codes.length;i++)lines.push(fmtRow(lastData.codes[i]));
   cpText(lines.join('\n'));
 }
@@ -431,6 +432,11 @@ function downloadFile(){window.location.href='/export';}
 async function clearList(){
   if(!confirm('Clear the code list and all comments?'))return;
   try{await fetch('/clear',{method:'POST'});lastJson='';}catch(e){}
+}
+async function clearNoCmt(){
+  if(!confirm('Delete all codes WITHOUT comments? Commented entries are kept.'))return;
+  try{var r=await fetch('/clear-uncommented',{method:'POST'});var j=await r.json();toast('Removed '+j.removed+', kept '+j.kept);}catch(e){}
+  lastJson='';
 }
 function toast(t){var el=document.getElementById('toast');el.textContent=t;el.style.display='block';clearTimeout(el._h);el._h=setTimeout(function(){el.style.display='none';},1400);}
 function cpText(t){
@@ -619,40 +625,45 @@ void handleClear() {
   server.send(200, "application/json", "{\"ok\":true}");
 }
 
+void handleClearUncommented() {
+  uint8_t oldest = (uint8_t)((histHead + kHistorySize - histCount) % kHistorySize);
+  uint8_t n = 0;
+  for (uint8_t i = 0; i < histCount; i++) {
+    uint8_t idx = (uint8_t)((oldest + i) % kHistorySize);
+    if (comments[idx][0] == 0) continue;
+    tmpH[n] = history[idx];
+    memcpy(tmpC[n], comments[idx], sizeof(comments[idx]));
+    n++;
+  }
+  uint8_t removed = (uint8_t)(histCount - n);
+  for (uint8_t i = 0; i < n; i++) {
+    history[i] = tmpH[i];
+    memcpy(comments[i], tmpC[i], sizeof(comments[i]));
+  }
+  histHead = (uint8_t)(n % kHistorySize);
+  histCount = n;
+  Serial.printf("[WEB] Cleared %u entries without comments (%u kept).\n",
+                (unsigned)removed, (unsigned)n);
+  char resp[64];
+  snprintf(resp, sizeof(resp), "{\"ok\":true,\"kept\":%u,\"removed\":%u}",
+           (unsigned)n, (unsigned)removed);
+  server.send(200, "application/json", resp);
+}
+
 void handleExport() {
   String out;
   out.reserve(3072);
   out += "# IR Sniffer export\n\n";
-  out += "| Time | Protocol | Bits | Value | Comment |\n";
-  out += "| --- | --- | --- | --- | --- |\n";
+  out += "| Protocol | Bits | Value | Comment |\n";
+  out += "| --- | --- | --- | --- |\n";
   char hexval[24];
-  char tbuf[16];
   for (uint8_t i = 0; i < histCount; i++) {
     uint8_t idx = (uint8_t)((histHead + kHistorySize - 1 - i) % kHistorySize);
     const IRCodeEntry& e = history[idx];
     snprintf(hexval, sizeof(hexval), "0x%llX", (unsigned long long)e.value);
-    int64_t wall = entryWallMs(e.ts);
-    if (wall > 0) {
-      uint32_t secs = (uint32_t)(wall / 1000 + (int64_t)tzOffsetMinutes * 60LL);
-      secs %= 86400UL;
-      snprintf(tbuf, sizeof(tbuf), "%02u:%02u:%02u", (unsigned)(secs / 3600UL),
-               (unsigned)((secs % 3600UL) / 60UL), (unsigned)(secs % 60UL));
-    } else {
-      uint32_t secs = e.ts / 1000UL;
-      uint32_t hh = secs / 3600UL;
-      uint32_t mm = (secs % 3600UL) / 60UL;
-      uint32_t ss = secs % 60UL;
-      if (hh > 0) {
-        snprintf(tbuf, sizeof(tbuf), "%u:%02u:%02u", (unsigned)hh, (unsigned)mm, (unsigned)ss);
-      } else {
-        snprintf(tbuf, sizeof(tbuf), "%u:%02u", (unsigned)mm, (unsigned)ss);
-      }
-    }
     String cmt(comments[idx]);
     cmt.replace("|", "\\|");
     out += "| ";
-    out += tbuf;
-    out += " | ";
     out += typeToString(e.type);
     out += " | ";
     out += String((unsigned int)e.bits);
@@ -910,6 +921,7 @@ void setup() {
   server.on("/settings", HTTP_GET, handleSettingsGet);
   server.on("/settings", HTTP_POST, handleSettingsPost);
   server.on("/clear", HTTP_ANY, handleClear);
+  server.on("/clear-uncommented", HTTP_ANY, handleClearUncommented);
   server.on("/export", HTTP_GET, handleExport);
   server.on("/wifi/reset", HTTP_GET, handleWifiReset);
   server.onNotFound(handleNotFound);

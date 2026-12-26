@@ -50,7 +50,8 @@ notes such as Obsidian.
   bottom of the page even when the list is empty.
 - Per-code comment field, saved on the device.
 - Per-code delete button; header buttons: copy all to clipboard, download the
-  whole list as a markdown table (`ir-codes.md`), clear the list, reset Wi-Fi settings.
+  whole list as a markdown table (`ir-codes.md`), clear the list, drop every
+  code without comments, reset Wi-Fi settings.
 - Drag & drop rows in the web UI to arrange codes into a custom sequence (e.g.,
   a remote-button sequence); the order is stored on the device and used by copy
   and export until a new code arrives.
@@ -106,6 +107,7 @@ pio run -e d1_mini -t upload  # build and upload to the board
 | POST | `/reorder` | store manual list order (`order`: comma-separated timestamps, top row first) |
 | GET/POST | `/settings` | read or change toggles (POST args `accept=1` / `0`, `dedup=1` / `0`, `emit=1` / `0`; the emitter flag is persisted in EEPROM) |
 | POST | `/clear` | clear the whole list and all comments |
+| POST | `/clear-uncommented` | delete all entries without comments (commented ones are kept); response carries `kept`/`removed` counts |
 | GET | `/export` | download the list as a markdown table (`ir-codes.md`) |
 | GET | `/wifi/reset` | erase Wi-Fi settings and reboot into portal mode |
 
