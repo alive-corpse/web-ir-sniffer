@@ -6,19 +6,22 @@
 #include <EEPROM.h>
 #include <IRremoteESP8266.h>
 #include <IRrecv.h>
+#include <IRsend.h>
 #include <IRutils.h>
 
 const uint16_t kRecvPin = 14;            // D5 on Wemos / GPIO14
+const uint8_t kEmitPin = 4;              // D2 on Wemos / GPIO4
 const char kApName[] = "IR-Sniffer-Setup";
 const uint8_t kTolerancePercent = 20;
-const bool kFilterUnknown = true;
 const uint32_t kCredsMagic = 0x49525746UL;
 
 IRrecv recv(kRecvPin);
+IRsend emitter(kEmitPin);
 decode_results results;
 
 // ---------- IR code history ----------
 const uint8_t kHistorySize = 48;
+int64_t entryWallMs(uint32_t ts);
 
 struct IRCodeEntry {
   uint32_t ts;
@@ -29,8 +32,15 @@ struct IRCodeEntry {
 
 IRCodeEntry history[kHistorySize];
 char comments[kHistorySize][48];
+static IRCodeEntry tmpH[kHistorySize];
+static char tmpC[kHistorySize][48];
 uint8_t histHead = 0;
 uint8_t histCount = 0;
+bool browserSynced = false;
+int64_t syncEpochMs = 0;
+uint32_t syncMillis = 0;
+int32_t tzOffsetMinutes = 0;
+bool dedupAllCodes = false;
 
 void historyAdd(const decode_results& r) {
   memset(comments[histHead], 0, sizeof(comments[histHead]));
@@ -40,6 +50,88 @@ void historyAdd(const decode_results& r) {
   history[histHead].value = r.value;
   histHead = (uint8_t)((histHead + 1) % kHistorySize);
   if (histCount < kHistorySize) histCount++;
+}
+
+int64_t entryWallMs(uint32_t ts) {
+  if (!browserSynced) return 0;
+  int64_t w = syncEpochMs + (int64_t)(int32_t)(ts - syncMillis);
+  return w > 0 ? w : 0;
+}
+
+bool sameCode(const IRCodeEntry& e, decode_type_t type, uint16_t bits, uint64_t value) {
+  return (int)e.type == (int)type && e.bits == bits && e.value == value;
+}
+
+bool historyMergeDuplicate(const decode_results& r) {
+  uint8_t oldest = (uint8_t)((histHead + kHistorySize - histCount) % kHistorySize);
+  char chosen[sizeof(comments[0])];
+  memset(chosen, 0, sizeof(chosen));
+  bool matched = false;
+  uint8_t n = 0;
+  for (uint8_t i = 0; i < histCount; i++) {
+    uint8_t idx = (uint8_t)((oldest + i) % kHistorySize);
+    if (sameCode(history[idx], r.decode_type, r.bits, r.value)) {
+      matched = true;
+      if (comments[idx][0] != 0) strncpy(chosen, comments[idx], sizeof(chosen));
+      continue;
+    }
+    tmpH[n] = history[idx];
+    memcpy(tmpC[n], comments[idx], sizeof(comments[idx]));
+    n++;
+  }
+  if (!matched) return false;
+  chosen[sizeof(chosen) - 1] = 0;
+  tmpH[n].ts = millis();
+  tmpH[n].type = r.decode_type;
+  tmpH[n].bits = r.bits;
+  tmpH[n].value = r.value;
+  memcpy(tmpC[n], chosen, sizeof(chosen));
+  n++;
+  for (uint8_t i = 0; i < n; i++) {
+    history[i] = tmpH[i];
+    memcpy(comments[i], tmpC[i], sizeof(comments[i]));
+  }
+  histHead = (uint8_t)(n % kHistorySize);
+  histCount = n;
+  return true;
+}
+
+void historyCollapseDuplicates() {
+  if (histCount < 2) return;
+  uint8_t oldest = (uint8_t)((histHead + kHistorySize - histCount) % kHistorySize);
+  uint8_t before = histCount;
+  uint8_t n = 0;
+  for (uint8_t i = 0; i < histCount; i++) {
+    uint8_t idx = (uint8_t)((oldest + i) % kHistorySize);
+    bool keeper = true;
+    for (uint8_t j = (uint8_t)(i + 1); j < histCount; j++) {
+      uint8_t k2 = (uint8_t)((oldest + j) % kHistorySize);
+      if (sameCode(history[k2], history[idx].type, history[idx].bits, history[idx].value)) {
+        keeper = false;
+        break;
+      }
+    }
+    if (!keeper) continue;
+    char chosen[sizeof(comments[0])];
+    memset(chosen, 0, sizeof(chosen));
+    for (uint8_t j = 0; j < histCount; j++) {
+      uint8_t k2 = (uint8_t)((oldest + j) % kHistorySize);
+      if (!sameCode(history[k2], history[idx].type, history[idx].bits, history[idx].value)) continue;
+      if (comments[k2][0] != 0) strncpy(chosen, comments[k2], sizeof(chosen));
+    }
+    chosen[sizeof(chosen) - 1] = 0;
+    tmpH[n] = history[idx];
+    memcpy(tmpC[n], chosen, sizeof(chosen));
+    n++;
+  }
+  if (n == before) return;
+  for (uint8_t i = 0; i < n; i++) {
+    history[i] = tmpH[i];
+    memcpy(comments[i], tmpC[i], sizeof(comments[i]));
+  }
+  histHead = (uint8_t)(n % kHistorySize);
+  histCount = n;
+  Serial.printf("[WEB] Duplicate codes merged: %u -> %u entries.\n", (unsigned)before, (unsigned)n);
 }
 
 // ---------- WiFi credentials storage ----------
@@ -69,6 +161,26 @@ void clearCreds() {
   EEPROM.commit();
 }
 
+// ---------- App flags storage ----------
+const uint16_t kFlagsAddr = 104;
+const uint32_t kFlagsMagic = 0x464C4147UL;
+
+struct AppFlags {
+  uint32_t magic;
+  bool emitterOn;
+};
+AppFlags flags;
+
+void loadFlags() {
+  EEPROM.get(kFlagsAddr, flags);
+  if (flags.magic != kFlagsMagic) memset(&flags, 0, sizeof(flags));
+}
+
+void saveFlags() {
+  EEPROM.put(kFlagsAddr, flags);
+  EEPROM.commit();
+}
+
 // ---------- Web state ----------
 enum WebMode { WEB_PORTAL, WEB_STA };
 WebMode webMode = WEB_PORTAL;
@@ -77,6 +189,7 @@ ESP8266WebServer server(80);
 DNSServer dns;
 uint32_t lastReconnectTry = 0;
 uint8_t reconnectFails = 0;
+bool acceptAllCodes = false;
 
 void startPortal() {
   WiFi.mode(WIFI_AP_STA);
@@ -166,60 +279,93 @@ const char STA_PAGE[] PROGMEM = R"rawliteral(<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>IR Sniffer</title>
+<title>WEB IR Sniffer</title>
 <style>
-body{font-family:system-ui,sans-serif;max-width:760px;margin:14px auto;padding:0 12px;background:#111;color:#eee}
-header{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+body{font-family:system-ui,sans-serif;max-width:760px;margin:14px auto;padding:0 12px;background:#111;color:#eee;min-height:calc(100vh - 28px);box-sizing:border-box;display:flex;flex-direction:column}
+#topbar{position:sticky;top:0;z-index:20;background:#111}
+header{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin-bottom:8px}
+#controls{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;margin-bottom:10px}
 h1{font-size:1.15em;margin:0}
 #ip{color:#8ab4f8;font-size:.85em}
 .btns{display:flex;gap:6px;flex-wrap:wrap}
 button{width:34px;height:34px;padding:0;border-radius:6px;border:1px solid #444;background:#1e1e1e;color:#eee;cursor:pointer;display:inline-flex;align-items:center;justify-content:center}
 button svg{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+#list{flex:1 0 auto}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:6px 4px;border-bottom:1px solid #262626;font-family:ui-monospace,Consolas,monospace;font-size:14px}
+#list .row{cursor:grab}
+.dragging{opacity:.35}
 .t{color:#777;min-width:56px}
 .p{color:#ffd479;min-width:70px}
 .b{color:#777;min-width:38px}
 .v{flex:1;color:#9ef09e;word-break:break-all;min-width:120px}
 .cmt{flex:1 1 150px;min-width:130px;background:#1a1a1a;border:1px solid #383838;color:#ffd479;font-family:inherit;font-size:13px;padding:5px 6px;border-radius:4px}
 .empty{color:#777;padding:16px;text-align:center}
+.checks{display:flex;flex-direction:column;gap:4px;margin-left:auto;align-items:flex-start}
+.crow{display:flex;gap:12px;flex-wrap:wrap}
+.sw{display:inline-flex;align-items:center;gap:6px;font-size:.85em;color:#9aa;cursor:pointer}
+#accAll,#dedup,#emitOn{width:16px;height:16px;accent-color:#2d6cdf;margin:0}
 #toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);background:#2d6cdf;color:#fff;padding:6px 14px;border-radius:6px;display:none;font-size:14px;z-index:5}
+footer{color:#777;font-size:.72em;text-align:center;margin:18px 0 6px}
+footer a{color:#8ab4f8;text-decoration:none}
 </style>
 </head>
 <body>
+<div id="topbar">
 <header>
-  <div><h1>IR Sniffer &mdash; received codes</h1><span id="ip"></span></div>
+  <h1>WEB IR Sniffer</h1><span id="ip"></span>
+</header>
+<div id="controls">
   <div class="btns">
     <button title="Copy all" onclick="copyAll()"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg></button>
     <button title="Download file" onclick="downloadFile()"><svg viewBox="0 0 24 24"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 20h14"/></svg></button>
     <button title="Clear list" onclick="clearList()"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6.5 7l1 13h9l1-13M10 11v6M14 11v6"/></svg></button>
     <button title="Change WiFi" onclick="resetWifi()"><svg viewBox="0 0 24 24"><path d="M2.5 9.5a14 14 0 0 1 19 0M5.5 13a9.5 9.5 0 0 1 13 0M8.5 16.5a5 5 0 0 1 7 0"/><circle cx="12" cy="19.5" r="1"/></svg></button>
   </div>
-</header>
+  <div class="checks">
+    <div class="crow">
+      <label class="sw"><input type="checkbox" id="accAll" onchange="setAccAll(this.checked)"><span>accept all codes (incl. unknown)</span></label>
+    </div>
+    <div class="crow">
+      <label class="sw"><input type="checkbox" id="dedup" onchange="setDedup(this.checked)"><span>update duplicates on repeat</span></label>
+      <label class="sw"><input type="checkbox" id="emitOn" onchange="setEmit(this.checked)"><span>emit via IR LED</span></label>
+    </div>
+  </div>
+</div>
+</div>
 <div id="list"><div class="empty">Waiting for signals...</div></div>
+<footer>&copy; Evgeniy Shumilov &middot; <a href="https://github.com/alive-corpse/web-ir-sniffer">GitHub</a></footer>
 <div id="toast"></div>
 <script>
 var lastJson='',lastData=null;
+var accAllPending=false,dedupPending=false,emitPending=false;
 var I_COPY='<svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>';
 var I_X='<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>';
+var I_EMIT='<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.5"/><path d="M12 4.5V7M12 17v2.5M4.5 12H7M17 12h2.5M6.7 6.7l1.8 1.8M15.5 15.5l1.8 1.8M17.3 6.7l-1.8 1.8M8.5 15.5l-1.8 1.8"/></svg>';
 function fmtSec(s){var h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return (h?h+':':'')+(m<10&&h?'0':'')+m+':'+(x<10?'0':'')+x;}
+function pad2(x){return (x<10?'0':'')+x;}
+function fmtTime(c){if(c.w&&c.w>0){var d=new Date(c.w);return pad2(d.getHours())+':'+pad2(d.getMinutes())+':'+pad2(d.getSeconds());}return fmtSec(Math.floor(c.t/1000));}
 function esc(s){return String(s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
 async function poll(){
   try{
-    var r=await fetch('/codes');
+    var r=await fetch('/codes?now='+Date.now()+'&tz='+(-new Date().getTimezoneOffset()));
     var txt=await r.text();
     if(txt===lastJson)return;
     var ae=document.activeElement;
     if(ae&&ae.classList&&ae.classList.contains('cmt'))return;
     lastJson=txt;
     var j=JSON.parse(txt);lastData=j;
+    if(typeof j.acceptAll==='boolean'){var a=document.getElementById('accAll');if(a&&a.checked!==j.acceptAll&&!accAllPending)a.checked=j.acceptAll;}
+    if(typeof j.dedup==='boolean'){var d=document.getElementById('dedup');if(d&&d.checked!==j.dedup&&!dedupPending)d.checked=j.dedup;}
+    if(typeof j.emitter==='boolean'){var em=document.getElementById('emitOn');if(em&&em.checked!==j.emitter&&!emitPending)em.checked=j.emitter;}
     document.getElementById('ip').textContent='http://'+j.ip;
     var list=document.getElementById('list');
     if(!j.codes.length){list.innerHTML='<div class="empty">Waiting for signals...</div>';return;}
     var html='';
     for(var i=0;i<j.codes.length;i++){
       var c=j.codes[i];
-      html+='<div class="row"><span class="t">'+fmtSec(Math.floor(c.t/1000))+'</span><span class="p">'+esc(c.p)+'</span><span class="b">'+c.b+'b</span><span class="v">'+esc(c.v)+'</span>'
+      html+='<div class="row" draggable="true" data-t="'+c.t+'" ondragstart="dStart(event,this)" ondragover="dOver(event,this)" ondrop="event.preventDefault()" ondragend="dEnd()"><span class="t">'+fmtTime(c)+'</span><span class="p">'+esc(c.p)+'</span><span class="b">'+c.b+'b</span><span class="v">'+esc(c.v)+'</span>'
         +'<input class="cmt" maxlength="15" placeholder="comment" value="'+esc(c.c||'')+'" onchange="saveCmt('+c.t+',this)">'
+        +(j.emitter?'<button title="Send via IR LED" onclick="emitCode('+c.t+')">'+I_EMIT+'</button>':'')
         +'<button title="Copy" onclick="cp(\''+c.v+'\')">'+I_COPY+'</button>'
         +'<button title="Delete" onclick="delOne('+c.t+')">'+I_X+'</button></div>';
     }
@@ -234,8 +380,47 @@ async function delOne(t){
   try{await fetch('/delete',{method:'POST',body:new URLSearchParams({t:String(t)})});}catch(e){}
   lastJson='';
 }
+async function setAccAll(on){
+  accAllPending=true;
+  try{await fetch('/settings',{method:'POST',body:new URLSearchParams({accept:on?'1':'0'})});}catch(e){}
+  accAllPending=false;lastJson='';
+}
+async function setDedup(on){
+  dedupPending=true;
+  try{await fetch('/settings',{method:'POST',body:new URLSearchParams({dedup:on?'1':'0'})});}catch(e){}
+  dedupPending=false;lastJson='';
+}
+async function setEmit(on){
+  emitPending=true;
+  try{await fetch('/settings',{method:'POST',body:new URLSearchParams({emit:on?'1':'0'})});}catch(e){}
+  emitPending=false;lastJson='';
+}
+async function emitCode(t){
+  try{var r=await fetch('/emit',{method:'POST',body:new URLSearchParams({t:String(t)})});var j=await r.json();toast(j.ok?'Signal sent':'Send failed');}catch(e){toast('Send failed');}
+}
+var dragEl=null;
+function dStart(ev,el){dragEl=el;el.classList.add('dragging');try{ev.dataTransfer.effectAllowed='move';}catch(e){}}
+function dOver(ev,el){
+  if(!dragEl||el===dragEl)return;
+  ev.preventDefault();
+  var r=el.getBoundingClientRect();
+  if((ev.clientY-r.top)>r.height/2)el.parentNode.insertBefore(dragEl,el.nextSibling);
+  else el.parentNode.insertBefore(dragEl,el);
+}
+function dEnd(){
+  if(!dragEl)return;
+  dragEl.classList.remove('dragging');
+  dragEl=null;
+  saveOrder();
+}
+async function saveOrder(){
+  var rows=document.querySelectorAll('#list .row'),ids=[];
+  for(var i=0;i<rows.length;i++)ids.push(rows[i].getAttribute('data-t'));
+  if(!ids.length)return;
+  try{await fetch('/reorder',{method:'POST',body:new URLSearchParams({order:ids.join(',')})});lastJson='';toast('Order saved');}catch(e){}
+}
 function mdEsc(s){return String(s).replace(/\|/g,'\\|');}
-function fmtRow(c){return '| '+fmtSec(Math.floor(c.t/1000))+' | '+c.p+' | '+c.b+' | '+c.v+' | '+mdEsc(c.c||'')+' |';}
+function fmtRow(c){return '| '+fmtTime(c)+' | '+c.p+' | '+c.b+' | '+c.v+' | '+mdEsc(c.c||'')+' |';}
 async function copyAll(){
   if(!lastData||!lastData.codes.length){toast('Empty list');return;}
   var lines=['# IR Sniffer export','','| Time | Protocol | Bits | Value | Comment |','| --- | --- | --- | --- | --- |'];
@@ -266,6 +451,7 @@ poll();setInterval(poll,1000);
 
 // ---------- HTTP handlers ----------
 void handleRoot() {
+  server.sendHeader("Cache-Control", "no-store");
   if (webMode == WEB_PORTAL) {
     server.send(200, "text/html", PORTAL_PAGE);
   } else {
@@ -349,13 +535,34 @@ void handleConnect() {
 }
 
 void handleCodes() {
+  String nowArg = server.arg("now");
+  if (nowArg.length() > 0) {
+    int64_t nowMs = strtoll(nowArg.c_str(), nullptr, 10);
+    if (nowMs > 100000000000LL && nowMs < 4000000000000LL) {
+      syncEpochMs = nowMs;
+      syncMillis = millis();
+      browserSynced = true;
+    }
+  }
+  String tzArg = server.arg("tz");
+  if (tzArg.length() > 0) {
+    int32_t tz = (int32_t)strtol(tzArg.c_str(), nullptr, 10);
+    if (tz >= -840 && tz <= 900) tzOffsetMinutes = tz;
+  }
   static String out;
   out = "";
-  out.reserve(4096);
+  out.reserve(6144);
   char hexval[24];
+  char wbuf[24];
   out += "{\"ip\":\"";
   out += WiFi.localIP().toString();
-  out += "\",\"codes\":[";
+  out += "\",\"acceptAll\":";
+  out += acceptAllCodes ? "true" : "false";
+    out += ",\"dedup\":";
+    out += dedupAllCodes ? "true" : "false";
+    out += ",\"emitter\":";
+    out += flags.emitterOn ? "true" : "false";
+    out += ",\"codes\":[";
   bool first = true;
   for (uint8_t i = 0; i < histCount; i++) {
     uint8_t idx = (uint8_t)((histHead + kHistorySize - 1 - i) % kHistorySize);
@@ -373,7 +580,10 @@ void handleCodes() {
     out += hexval;
     out += "\",\"c\":\"";
     jsonAppendEscaped(out, String(comments[idx]));
-    out += "\"}";
+    out += '"';
+    snprintf(wbuf, sizeof(wbuf), ",\"w\":%lld", (long long)entryWallMs(e.ts));
+    out += wbuf;
+    out += '}';
   }
   out += "]}";
   server.send(200, "application/json", out);
@@ -421,14 +631,22 @@ void handleExport() {
     uint8_t idx = (uint8_t)((histHead + kHistorySize - 1 - i) % kHistorySize);
     const IRCodeEntry& e = history[idx];
     snprintf(hexval, sizeof(hexval), "0x%llX", (unsigned long long)e.value);
-    uint32_t secs = e.ts / 1000UL;
-    uint32_t hh = secs / 3600UL;
-    uint32_t mm = (secs % 3600UL) / 60UL;
-    uint32_t ss = secs % 60UL;
-    if (hh > 0) {
-      snprintf(tbuf, sizeof(tbuf), "%u:%02u:%02u", (unsigned)hh, (unsigned)mm, (unsigned)ss);
+    int64_t wall = entryWallMs(e.ts);
+    if (wall > 0) {
+      uint32_t secs = (uint32_t)(wall / 1000 + (int64_t)tzOffsetMinutes * 60LL);
+      secs %= 86400UL;
+      snprintf(tbuf, sizeof(tbuf), "%02u:%02u:%02u", (unsigned)(secs / 3600UL),
+               (unsigned)((secs % 3600UL) / 60UL), (unsigned)(secs % 60UL));
     } else {
-      snprintf(tbuf, sizeof(tbuf), "%u:%02u", (unsigned)mm, (unsigned)ss);
+      uint32_t secs = e.ts / 1000UL;
+      uint32_t hh = secs / 3600UL;
+      uint32_t mm = (secs % 3600UL) / 60UL;
+      uint32_t ss = secs % 60UL;
+      if (hh > 0) {
+        snprintf(tbuf, sizeof(tbuf), "%u:%02u:%02u", (unsigned)hh, (unsigned)mm, (unsigned)ss);
+      } else {
+        snprintf(tbuf, sizeof(tbuf), "%u:%02u", (unsigned)mm, (unsigned)ss);
+      }
     }
     String cmt(comments[idx]);
     cmt.replace("|", "\\|");
@@ -450,8 +668,6 @@ void handleExport() {
 
 void handleDelete() {
   uint32_t ts = (uint32_t)strtoul(server.arg("t").c_str(), nullptr, 10);
-  static IRCodeEntry tmpHistory[kHistorySize];
-  static char tmpComments[kHistorySize][48];
   uint8_t n = 0;
   bool found = false;
   uint8_t oldest = (uint8_t)((histHead + kHistorySize - histCount) % kHistorySize);
@@ -461,17 +677,130 @@ void handleDelete() {
       found = true;
       continue;
     }
-    tmpHistory[n] = history[idx];
-    memcpy(tmpComments[n], comments[idx], sizeof(comments[idx]));
+    tmpH[n] = history[idx];
+    memcpy(tmpC[n], comments[idx], sizeof(comments[idx]));
     n++;
   }
   for (uint8_t i = 0; i < n; i++) {
-    history[i] = tmpHistory[i];
-    memcpy(comments[i], tmpComments[i], sizeof(comments[i]));
+    history[i] = tmpH[i];
+    memcpy(comments[i], tmpC[i], sizeof(comments[i]));
   }
-  histHead = n;
+  histHead = (uint8_t)(n % kHistorySize);
   histCount = n;
   server.send(200, "application/json", found ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"code not found\"}");
+}
+
+void handleEmit() {
+  if (!flags.emitterOn) {
+    server.send(200, "application/json", "{\"ok\":false,\"error\":\"emitter disabled\"}");
+    return;
+  }
+  uint32_t ts = (uint32_t)strtoul(server.arg("t").c_str(), nullptr, 10);
+  for (uint8_t i = 0; i < histCount; i++) {
+    uint8_t idx = (uint8_t)((histHead + kHistorySize - 1 - i) % kHistorySize);
+    if (history[idx].ts != ts) continue;
+    const IRCodeEntry& e = history[idx];
+    Serial.printf("[EMIT] %s | Bits: %u | Value: 0x%llX\n", typeToString(e.type),
+                  (unsigned)e.bits, (unsigned long long)e.value);
+    bool ok = emitter.send(e.type, e.value, e.bits);
+    server.send(200, "application/json",
+                ok ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"protocol not supported\"}");
+    return;
+  }
+  server.send(200, "application/json", "{\"ok\":false,\"error\":\"code not found\"}");
+}
+
+void handleReorder() {
+  String a = server.arg("order");
+  uint32_t wanted[kHistorySize];
+  uint8_t nWant = 0;
+  bool malformed = false;
+  uint32_t acc = 0;
+  bool inNum = false;
+  for (int i = 0; i <= (int)a.length(); i++) {
+    char ch = (i < (int)a.length()) ? a.charAt(i) : ',';
+    if (ch >= '0' && ch <= '9') {
+      acc = acc * 10 + (uint32_t)(ch - '0');
+      inNum = true;
+    } else if (inNum) {
+      if (nWant < kHistorySize) wanted[nWant++] = acc;
+      acc = 0;
+      inNum = false;
+    }
+  }
+  bool used[kHistorySize] = {};
+  uint8_t n = 0;
+  uint8_t oldest = (uint8_t)((histHead + kHistorySize - histCount) % kHistorySize);
+  for (uint8_t i = 0; i < nWant && !malformed; i++) {
+    bool found = false;
+    for (uint8_t k = 0; k < histCount; k++) {
+      uint8_t idx = (uint8_t)((oldest + k) % kHistorySize);
+      if (!used[idx] && history[idx].ts == wanted[i]) {
+        used[idx] = true;
+        tmpH[n] = history[idx];
+        memcpy(tmpC[n], comments[idx], sizeof(comments[idx]));
+        n++;
+        found = true;
+        break;
+      }
+    }
+    if (!found) malformed = true;
+  }
+  if (malformed || n != nWant || n == 0) {
+    server.send(200, "application/json", "{\"ok\":false,\"error\":\"invalid order\"}");
+    return;
+  }
+  // wanted[0] is the top row; ring slot n-1 is displayed first (top)
+  for (uint8_t i = 0; i < n; i++) {
+    history[i] = tmpH[n - 1 - i];
+    memcpy(comments[i], tmpC[n - 1 - i], sizeof(comments[i]));
+  }
+  histHead = (uint8_t)(n % kHistorySize);
+  histCount = n;
+  Serial.println(F("[WEB] Code list reordered."));
+  server.send(200, "application/json", "{\"ok\":true}");
+}
+
+void sendSettingsJson() {
+  String out = "{\"acceptAll\":";
+  out += acceptAllCodes ? "true" : "false";
+  out += ",\"dedup\":";
+  out += dedupAllCodes ? "true" : "false";
+  out += ",\"emitter\":";
+  out += flags.emitterOn ? "true" : "false";
+  out += "}";
+  server.send(200, "application/json", out);
+}
+
+void handleSettingsGet() {
+  sendSettingsJson();
+}
+
+void handleSettingsPost() {
+  if (server.hasArg("accept")) {
+    bool next = (server.arg("accept") == "1" || server.arg("accept") == "true");
+    if (next != acceptAllCodes) {
+      Serial.printf("[WEB] Accept-all mode %s\n", next ? "ON" : "OFF");
+      acceptAllCodes = next;
+    }
+  }
+  if (server.hasArg("dedup")) {
+    bool next = (server.arg("dedup") == "1" || server.arg("dedup") == "true");
+    if (next != dedupAllCodes) {
+      Serial.printf("[WEB] Dedup mode %s\n", next ? "ON" : "OFF");
+      dedupAllCodes = next;
+      if (next) historyCollapseDuplicates();
+    }
+  }
+  if (server.hasArg("emit")) {
+    bool next = (server.arg("emit") == "1" || server.arg("emit") == "true");
+    if (next != flags.emitterOn) {
+      Serial.printf("[WEB] IR emitter %s\n", next ? "ON" : "OFF");
+      flags.emitterOn = next;
+      saveFlags();
+    }
+  }
+  sendSettingsJson();
 }
 
 void handleWifiReset() {
@@ -497,19 +826,27 @@ void handleIr() {
   static uint32_t lastMs = 0;
 
   if (!recv.decode(&results)) return;
-  if (results.bits == 0) {
+  if (results.decode_type == NEC && results.value == 0xFFFFFFFFFFFFFFFFULL) {
     recv.resume();
     return;
   }
-  if (kFilterUnknown && results.decode_type == UNKNOWN) {
-    recv.resume();
-    return;
+  if (!acceptAllCodes) {
+    if (results.bits == 0 || results.decode_type == UNKNOWN) {
+      recv.resume();
+      return;
+    }
   }
 
   uint32_t now = millis();
   bool duplicate = ((int)results.decode_type == lastType) &&
                    ((uint64_t)results.value == lastValue) &&
                    (now - lastMs < 500);
+  if (dedupAllCodes && !duplicate) {
+    if (historyMergeDuplicate(results)) {
+      recv.resume();
+      return;
+    }
+  }
   if (!duplicate) {
     Serial.print(F("[IR] Protocol: "));
     Serial.print(typeToString(results.decode_type));
@@ -556,9 +893,11 @@ void setup() {
 
   EEPROM.begin(128);
   loadCreds();
+  loadFlags();
 
   recv.setTolerance(kTolerancePercent);
   recv.enableIRIn();
+  emitter.begin();
 
   server.on("/", HTTP_GET, handleRoot);
   server.on("/networks", HTTP_GET, handleNetworks);
@@ -566,6 +905,10 @@ void setup() {
   server.on("/codes", HTTP_GET, handleCodes);
   server.on("/comment", HTTP_ANY, handleComment);
   server.on("/delete", HTTP_ANY, handleDelete);
+  server.on("/emit", HTTP_ANY, handleEmit);
+  server.on("/reorder", HTTP_ANY, handleReorder);
+  server.on("/settings", HTTP_GET, handleSettingsGet);
+  server.on("/settings", HTTP_POST, handleSettingsPost);
   server.on("/clear", HTTP_ANY, handleClear);
   server.on("/export", HTTP_GET, handleExport);
   server.on("/wifi/reset", HTTP_GET, handleWifiReset);

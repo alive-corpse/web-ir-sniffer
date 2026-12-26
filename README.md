@@ -26,17 +26,39 @@ notes such as Obsidian.
 ## Features
 
 - Decodes common IR protocols (NEC, Sony, RC-5, SAMSUNG, ...). Noise frames
-  with no valid payload are filtered out; identical repeats within 500 ms are
-  debounced.
+  with no valid payload and the junk all-ones NEC frame (`0xFFFFFFFFFFFFFFFF`)
+  are filtered out — the latter even in accept-all mode; identical repeats
+  within 500 ms are debounced.
+- Runtime toggle **accept all codes (incl. unknown)** in the web UI — helps to
+  diagnose remotes that emit partial or non-standard frames; off by default.
+- Runtime toggle **update duplicates on repeat**: a repeated code merges all
+  matching rows into one fresh entry at the top of the list (time = newest
+  reception, comment = taken from the newest merged row that has one);
+  enabling the toggle also collapses duplicates already accumulated in the
+  list. Off by default.
+- Received-code times are real wall-clock time (HH:MM:SS) taken from the
+  browser's clock: every poll sends `now`/`tz`, and the uptime timestamps of
+  all entries — even those captured before the page was opened — are
+  converted retroactively.
 - Wi-Fi setup captive portal: on first boot (or when the saved network is
   lost) the device opens an access point `IR-Sniffer-Setup` — connect to it
   and open http://192.168.4.1 to scan networks and enter the password.
 - Web UI at the assigned IP address: list of the last 48 received codes
-  (time, protocol, bits, value in hex), auto-refresh once per second.
+  (time, protocol, bits, value in hex), auto-refresh once per second. The top
+  bar ("WEB IR Sniffer" + device address, action buttons and toggles) stays
+  fixed while a long list scrolls; the copyright footer is pinned to the
+  bottom of the page even when the list is empty.
 - Per-code comment field, saved on the device.
 - Per-code delete button; header buttons: copy all to clipboard, download the
   whole list as a markdown table (`ir-codes.md`), clear the list, reset Wi-Fi settings.
+- Drag & drop rows in the web UI to arrange codes into a custom sequence (e.g.,
+  a remote-button sequence); the order is stored on the device and used by copy
+  and export until a new code arrives.
 - Serial output of every accepted code in addition to the web UI.
+- Optional **IR LED emitter**: connect an infrared emitting diode to D2
+  (GPIO4). The `emit via IR LED` toggle is stored on the device (EEPROM, off
+  by default) and adds a send button next to every received code that
+  re-transmits it over IR.
 
 ## Hardware
 
@@ -44,6 +66,7 @@ notes such as Obsidian.
 | --- | --- |
 | Wemos D1 mini (ESP8266) | any ESP-8266 board works |
 | IR receiver module (VS1838B / TSOP1838 / KY-022 ...) | OUT → D5 (GPIO14), VCC → 3V3, GND → GND |
+| IR emitter diode (optional) | through a current-limiting resistor or driver → D2 (GPIO4), cathode → GND |
 
 Tip: keep the wiring short and add a 10–100 µF capacitor across the
 receiver's VCC/GND pins for a stable supply.
@@ -76,9 +99,12 @@ pio run -e d1_mini -t upload  # build and upload to the board
 | GET | `/` | UI page (setup portal or code list depending on mode) |
 | GET | `/networks` | scanned Wi-Fi networks (JSON) |
 | POST | `/connect` | connect to a network (`ssid`, `pass`) |
-| GET | `/codes` | received codes with comments (JSON) |
+| GET | `/codes` | received codes with comments (JSON); optional args `now` (browser epoch ms) and `tz` (UTC offset minutes) sync the device clock |
 | POST | `/comment` | save a comment for one code (`t`, `c`) |
 | POST | `/delete` | delete one code entry (`t`) |
+| POST | `/emit` | re-transmit a stored code via the IR LED (`t`); requires the emitter toggle to be on |
+| POST | `/reorder` | store manual list order (`order`: comma-separated timestamps, top row first) |
+| GET/POST | `/settings` | read or change toggles (POST args `accept=1` / `0`, `dedup=1` / `0`, `emit=1` / `0`; the emitter flag is persisted in EEPROM) |
 | POST | `/clear` | clear the whole list and all comments |
 | GET | `/export` | download the list as a markdown table (`ir-codes.md`) |
 | GET | `/wifi/reset` | erase Wi-Fi settings and reboot into portal mode |
@@ -88,9 +114,8 @@ pio run -e d1_mini -t upload  # build and upload to the board
 Constants at the top of `src/main.cpp`:
 
 - `kRecvPin` — IR receiver pin (default 14 / D5 on Wemos D1 mini)
+- `kEmitPin` — optional IR emitter LED pin (default 4 / D2 on Wemos D1 mini)
 - `kTolerancePercent` — decoder timing tolerance, % (default 20)
-- `kFilterUnknown` — drop frames that match no known protocol (default true;
-  set to false when sniffing a truly unknown protocol)
 - `kHistorySize` — code list capacity (default 48)
 - `kApName` — setup portal SSID
 
