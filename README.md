@@ -35,7 +35,9 @@ notes such as Obsidian.
   matching rows into one fresh entry at the top of the list (time = newest
   reception, comment = taken from the newest merged row that has one);
   enabling the toggle also collapses duplicates already accumulated in the
-  list. Off by default.
+  list. While this mode is on, every row shows a separate column with the
+  number of times its code was received; the counter lives in RAM only — it
+  is neither exported nor stored. Off by default.
 - Received-code times are real wall-clock time (HH:MM:SS) taken from the
   browser's clock: every poll sends `now`/`tz`, and the uptime timestamps of
   all entries — even those captured before the page was opened — are

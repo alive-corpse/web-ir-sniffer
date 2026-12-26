@@ -28,6 +28,7 @@ struct IRCodeEntry {
   decode_type_t type;
   uint16_t bits;
   uint64_t value;
+  uint32_t repeats;
 };
 
 IRCodeEntry history[kHistorySize];
@@ -48,6 +49,7 @@ void historyAdd(const decode_results& r) {
   history[histHead].type = r.decode_type;
   history[histHead].bits = r.bits;
   history[histHead].value = r.value;
+  history[histHead].repeats = 1;
   histHead = (uint8_t)((histHead + 1) % kHistorySize);
   if (histCount < kHistorySize) histCount++;
 }
@@ -67,11 +69,13 @@ bool historyMergeDuplicate(const decode_results& r) {
   char chosen[sizeof(comments[0])];
   memset(chosen, 0, sizeof(chosen));
   bool matched = false;
+  uint32_t sumR = 0;
   uint8_t n = 0;
   for (uint8_t i = 0; i < histCount; i++) {
     uint8_t idx = (uint8_t)((oldest + i) % kHistorySize);
     if (sameCode(history[idx], r.decode_type, r.bits, r.value)) {
       matched = true;
+      sumR += history[idx].repeats;
       if (comments[idx][0] != 0) strncpy(chosen, comments[idx], sizeof(chosen));
       continue;
     }
@@ -85,6 +89,7 @@ bool historyMergeDuplicate(const decode_results& r) {
   tmpH[n].type = r.decode_type;
   tmpH[n].bits = r.bits;
   tmpH[n].value = r.value;
+  tmpH[n].repeats = sumR + 1;
   memcpy(tmpC[n], chosen, sizeof(chosen));
   n++;
   for (uint8_t i = 0; i < n; i++) {
@@ -114,13 +119,16 @@ void historyCollapseDuplicates() {
     if (!keeper) continue;
     char chosen[sizeof(comments[0])];
     memset(chosen, 0, sizeof(chosen));
+    uint32_t sumR = 0;
     for (uint8_t j = 0; j < histCount; j++) {
       uint8_t k2 = (uint8_t)((oldest + j) % kHistorySize);
       if (!sameCode(history[k2], history[idx].type, history[idx].bits, history[idx].value)) continue;
-      if (comments[k2][0] != 0) strncpy(chosen, comments[k2], sizeof(chosen));
+      sumR += history[k2].repeats;
+      if (comments[k2][0] != 0) strncpy(chosen, comments[k2], sizeof(comments[k2]));
     }
     chosen[sizeof(chosen) - 1] = 0;
     tmpH[n] = history[idx];
+    tmpH[n].repeats = sumR;
     memcpy(tmpC[n], chosen, sizeof(chosen));
     n++;
   }
@@ -297,6 +305,7 @@ button svg{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:2;s
 .t{color:#777;min-width:56px}
 .p{color:#ffd479;min-width:70px}
 .b{color:#777;min-width:38px}
+.n{color:#8ab4f8;min-width:30px}
 .v{flex:1;color:#9ef09e;word-break:break-all;min-width:120px}
 .cmt{flex:1 1 150px;min-width:130px;background:#1a1a1a;border:1px solid #383838;color:#ffd479;font-family:inherit;font-size:13px;padding:5px 6px;border-radius:4px}
 .empty{color:#777;padding:16px;text-align:center}
@@ -364,7 +373,7 @@ async function poll(){
     var html='';
     for(var i=0;i<j.codes.length;i++){
       var c=j.codes[i];
-      html+='<div class="row" draggable="true" data-t="'+c.t+'" ondragstart="dStart(event,this)" ondragover="dOver(event,this)" ondrop="event.preventDefault()" ondragend="dEnd()"><span class="t">'+fmtTime(c)+'</span><span class="p">'+esc(c.p)+'</span><span class="b">'+c.b+'b</span><span class="v">'+esc(c.v)+'</span>'
+      html+='<div class="row" draggable="true" data-t="'+c.t+'" ondragstart="dStart(event,this)" ondragover="dOver(event,this)" ondrop="event.preventDefault()" ondragend="dEnd()"><span class="t">'+fmtTime(c)+'</span><span class="p">'+esc(c.p)+'</span><span class="b">'+c.b+'b</span>'+(j.dedup?'<span class="n" title="times received">\u00D7'+(c.n||1)+'</span>':'')+'<span class="v">'+esc(c.v)+'</span>'
         +'<input class="cmt" maxlength="15" placeholder="comment" value="'+esc(c.c||'')+'" onchange="saveCmt('+c.t+',this)">'
         +(j.emitter?'<button title="Send via IR LED" onclick="emitCode('+c.t+')">'+I_EMIT+'</button>':'')
         +'<button title="Copy" onclick="cp(\''+c.v+'\')">'+I_COPY+'</button>'
@@ -557,7 +566,7 @@ void handleCodes() {
   }
   static String out;
   out = "";
-  out.reserve(6144);
+  out.reserve(7168);
   char hexval[24];
   char wbuf[24];
   out += "{\"ip\":\"";
@@ -589,6 +598,8 @@ void handleCodes() {
     out += '"';
     snprintf(wbuf, sizeof(wbuf), ",\"w\":%lld", (long long)entryWallMs(e.ts));
     out += wbuf;
+    out += ",\"n\":";
+    out += String((unsigned long)e.repeats);
     out += '}';
   }
   out += "]}";
@@ -711,7 +722,7 @@ void handleEmit() {
     uint8_t idx = (uint8_t)((histHead + kHistorySize - 1 - i) % kHistorySize);
     if (history[idx].ts != ts) continue;
     const IRCodeEntry& e = history[idx];
-    Serial.printf("[EMIT] %s | Bits: %u | Value: 0x%llX\n", typeToString(e.type),
+    Serial.printf("[EMIT] %s | Bits: %u | Value: 0x%llX\n", typeToString(e.type).c_str(),
                   (unsigned)e.bits, (unsigned long long)e.value);
     bool ok = emitter.send(e.type, e.value, e.bits);
     server.send(200, "application/json",
