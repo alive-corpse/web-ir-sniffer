@@ -1,5 +1,6 @@
 // Universal IR signal sniffer: serial output + WiFi web UI with code list
 // First boot (or lost WiFi): open AP "IR-Sniffer-Setup" -> http://192.168.4.1
+#include <algorithm>
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
 #include <DNSServer.h>
@@ -140,6 +141,38 @@ void historyCollapseDuplicates() {
   histHead = (uint8_t)(n % kHistorySize);
   histCount = n;
   Serial.printf("[WEB] Duplicate codes merged: %u -> %u entries.\n", (unsigned)before, (unsigned)n);
+}
+
+// ---------- List ordering ----------
+int gSortField = 0; // 0 = manual, 1 = date, 2 = comment, 3 = repeats
+int gSortDir = 1;   // 1 = asc, -1 = desc
+static uint8_t orderIdx[kHistorySize];
+
+uint8_t buildOrder() {
+  for (uint8_t i = 0; i < histCount; i++) {
+    orderIdx[i] = (uint8_t)((histHead + kHistorySize - 1 - i) % kHistorySize);
+  }
+  if (gSortField == 0 || histCount < 2) return histCount;
+  std::stable_sort(orderIdx, orderIdx + histCount, [](uint8_t a, uint8_t b) {
+    if (gSortField == 2) {
+      // commented entries stay above empty ones in both directions
+      bool ea = comments[a][0] == 0;
+      bool eb = comments[b][0] == 0;
+      if (ea != eb) return !ea;
+      if (ea) return false;
+      int c = strcmp(comments[a], comments[b]);
+      return gSortDir > 0 ? c < 0 : c > 0;
+    }
+    int cmp = 0;
+    if (gSortField == 1) {
+      cmp = history[a].ts < history[b].ts ? -1 : (history[a].ts > history[b].ts);
+    } else {
+      cmp = history[a].repeats < history[b].repeats ? -1 : (history[a].repeats > history[b].repeats);
+    }
+    return cmp < 0;
+  });
+  if (gSortDir < 0 && gSortField != 2) std::reverse(orderIdx, orderIdx + histCount);
+  return histCount;
 }
 
 // ---------- WiFi credentials storage ----------
@@ -310,7 +343,10 @@ button svg{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:2;s
 .cmt{flex:1 1 150px;min-width:130px;background:#1a1a1a;border:1px solid #383838;color:#ffd479;font-family:inherit;font-size:13px;padding:5px 6px;border-radius:4px}
 .empty{color:#777;padding:16px;text-align:center}
 .checks{display:flex;flex-direction:column;gap:4px;margin-left:auto;align-items:flex-start}
-.crow{display:flex;gap:12px;flex-wrap:wrap}
+.crow{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+#sortField{height:34px;background:#1e1e1e;color:#eee;border:1px solid #444;border-radius:6px;font-size:.85em;padding:0 4px}
+button:disabled{opacity:.4;cursor:default}
+#sortDir.desc svg{transform:rotate(180deg)}
 .sw{display:inline-flex;align-items:center;gap:6px;font-size:.85em;color:#9aa;cursor:pointer}
 #accAll,#dedup,#emitOn{width:16px;height:16px;accent-color:#2d6cdf;margin:0}
 #toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);background:#2d6cdf;color:#fff;padding:6px 14px;border-radius:6px;display:none;font-size:14px;z-index:5}
@@ -339,6 +375,15 @@ footer a{color:#8ab4f8;text-decoration:none}
       <label class="sw"><input type="checkbox" id="dedup" onchange="setDedup(this.checked)"><span>update duplicates on repeat</span></label>
       <label class="sw"><input type="checkbox" id="emitOn" onchange="setEmit(this.checked)"><span>emit via IR LED</span></label>
     </div>
+    <div class="crow">
+      <select id="sortField" onchange="setSort()">
+        <option value="">manual order</option>
+        <option value="date">date</option>
+        <option value="comment">comment</option>
+        <option value="repeats" id="optRep" disabled>repeats</option>
+      </select>
+      <button id="sortDir" title="Toggle sort direction" onclick="toggleSortDir()" disabled><svg viewBox="0 0 24 24"><path d="M12 19V5m0 0l-5 5m5-5l5 5"/></svg></button>
+    </div>
   </div>
 </div>
 </div>
@@ -347,6 +392,7 @@ footer a{color:#8ab4f8;text-decoration:none}
 <div id="toast"></div>
 <script>
 var lastJson='',lastData=null;
+var sortField='',sortDir=1;
 var accAllPending=false,dedupPending=false,emitPending=false;
 var I_COPY='<svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>';
 var I_X='<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>';
@@ -357,7 +403,7 @@ function fmtTime(c){if(c.w&&c.w>0){var d=new Date(c.w);return pad2(d.getHours())
 function esc(s){return String(s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
 async function poll(){
   try{
-    var r=await fetch('/codes?now='+Date.now()+'&tz='+(-new Date().getTimezoneOffset()));
+    var r=await fetch('/codes?now='+Date.now()+'&tz='+(-new Date().getTimezoneOffset())+(sortField?'&sort='+sortField+'&dir='+sortDir:''));
     var txt=await r.text();
     if(txt===lastJson)return;
     var ae=document.activeElement;
@@ -367,13 +413,16 @@ async function poll(){
     if(typeof j.acceptAll==='boolean'){var a=document.getElementById('accAll');if(a&&a.checked!==j.acceptAll&&!accAllPending)a.checked=j.acceptAll;}
     if(typeof j.dedup==='boolean'){var d=document.getElementById('dedup');if(d&&d.checked!==j.dedup&&!dedupPending)d.checked=j.dedup;}
     if(typeof j.emitter==='boolean'){var em=document.getElementById('emitOn');if(em&&em.checked!==j.emitter&&!emitPending)em.checked=j.emitter;}
+    var repOpt=document.getElementById('optRep');
+    if(repOpt){repOpt.disabled=!j.dedup;if(!j.dedup&&sortField==='repeats'){sortField='';document.getElementById('sortField').value='';lastJson='';}}
+    document.getElementById('sortDir').disabled=!sortField;
     document.getElementById('ip').textContent='http://'+j.ip;
     var list=document.getElementById('list');
     if(!j.codes.length){list.innerHTML='<div class="empty">Waiting for signals...</div>';return;}
     var html='';
     for(var i=0;i<j.codes.length;i++){
       var c=j.codes[i];
-      html+='<div class="row" draggable="true" data-t="'+c.t+'" ondragstart="dStart(event,this)" ondragover="dOver(event,this)" ondrop="event.preventDefault()" ondragend="dEnd()"><span class="t">'+fmtTime(c)+'</span><span class="p">'+esc(c.p)+'</span><span class="b">'+c.b+'b</span>'+(j.dedup?'<span class="n" title="times received">\u00D7'+(c.n||1)+'</span>':'')+'<span class="v">'+esc(c.v)+'</span>'
+      html+='<div class="row" draggable="'+(sortField===''?'true':'false')+'" data-t="'+c.t+'" ondragstart="dStart(event,this)" ondragover="dOver(event,this)" ondrop="event.preventDefault()" ondragend="dEnd()"><span class="t">'+fmtTime(c)+'</span><span class="p">'+esc(c.p)+'</span><span class="b">'+c.b+'b</span>'+(j.dedup?'<span class="n" title="times received">\u00D7'+(c.n||1)+'</span>':'')+'<span class="v">'+esc(c.v)+'</span>'
         +'<input class="cmt" maxlength="15" placeholder="comment" value="'+esc(c.c||'')+'" onchange="saveCmt('+c.t+',this)">'
         +(j.emitter?'<button title="Send via IR LED" onclick="emitCode('+c.t+')">'+I_EMIT+'</button>':'')
         +'<button title="Copy" onclick="cp(\''+c.v+'\')">'+I_COPY+'</button>'
@@ -405,6 +454,8 @@ async function setEmit(on){
   try{await fetch('/settings',{method:'POST',body:new URLSearchParams({emit:on?'1':'0'})});}catch(e){}
   emitPending=false;lastJson='';
 }
+function setSort(){sortField=document.getElementById('sortField').value;lastJson='';}
+function toggleSortDir(){if(!sortField)return;sortDir=-sortDir;document.getElementById('sortDir').classList.toggle('desc',sortDir<0);lastJson='';}
 async function emitCode(t){
   try{var r=await fetch('/emit',{method:'POST',body:new URLSearchParams({t:String(t)})});var j=await r.json();toast(j.ok?'Signal sent':'Send failed');}catch(e){toast('Send failed');}
 }
@@ -437,7 +488,7 @@ async function copyAll(){
   for(var i=0;i<lastData.codes.length;i++)lines.push(fmtRow(lastData.codes[i]));
   cpText(lines.join('\n'));
 }
-function downloadFile(){window.location.href='/export';}
+function downloadFile(){window.location.href='/export'+(sortField?'?sort='+sortField+'&dir='+sortDir:'');}
 async function clearList(){
   if(!confirm('Clear the code list and all comments?'))return;
   try{await fetch('/clear',{method:'POST'});lastJson='';}catch(e){}
@@ -549,6 +600,12 @@ void handleConnect() {
   }
 }
 
+void readSortArgs() {
+  String sfArg = server.arg("sort");
+  gSortField = (sfArg == "date") ? 1 : ((sfArg == "comment") ? 2 : ((sfArg == "repeats") ? 3 : 0));
+  gSortDir = (server.arg("dir") == "-1") ? -1 : 1;
+}
+
 void handleCodes() {
   String nowArg = server.arg("now");
   if (nowArg.length() > 0) {
@@ -564,6 +621,7 @@ void handleCodes() {
     int32_t tz = (int32_t)strtol(tzArg.c_str(), nullptr, 10);
     if (tz >= -840 && tz <= 900) tzOffsetMinutes = tz;
   }
+  readSortArgs();
   static String out;
   out = "";
   out.reserve(7168);
@@ -578,9 +636,10 @@ void handleCodes() {
     out += ",\"emitter\":";
     out += flags.emitterOn ? "true" : "false";
     out += ",\"codes\":[";
+  uint8_t nOrd = buildOrder();
   bool first = true;
-  for (uint8_t i = 0; i < histCount; i++) {
-    uint8_t idx = (uint8_t)((histHead + kHistorySize - 1 - i) % kHistorySize);
+  for (uint8_t i = 0; i < nOrd; i++) {
+    uint8_t idx = orderIdx[i];
     const IRCodeEntry& e = history[idx];
     snprintf(hexval, sizeof(hexval), "0x%llX", (unsigned long long)e.value);
     if (!first) out += ',';
@@ -662,14 +721,16 @@ void handleClearUncommented() {
 }
 
 void handleExport() {
+  readSortArgs();
   String out;
   out.reserve(3072);
   out += "# IR Sniffer export\n\n";
   out += "| Protocol | Bits | Value | Comment |\n";
   out += "| --- | --- | --- | --- |\n";
   char hexval[24];
-  for (uint8_t i = 0; i < histCount; i++) {
-    uint8_t idx = (uint8_t)((histHead + kHistorySize - 1 - i) % kHistorySize);
+  uint8_t nOrd = buildOrder();
+  for (uint8_t i = 0; i < nOrd; i++) {
+    uint8_t idx = orderIdx[i];
     const IRCodeEntry& e = history[idx];
     snprintf(hexval, sizeof(hexval), "0x%llX", (unsigned long long)e.value);
     String cmt(comments[idx]);

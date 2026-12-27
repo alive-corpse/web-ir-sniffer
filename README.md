@@ -57,6 +57,12 @@ notes such as Obsidian.
 - Drag & drop rows in the web UI to arrange codes into a custom sequence (e.g.,
   a remote-button sequence); the order is stored on the device and used by copy
   and export until a new code arrives.
+- Sort controls under the toggles: arrange the list by date, comment or
+  reception count (the latter only while duplicates merging is on), in
+  ascending or descending order; when sorting by comment, entries with
+  comments always stay above the empty ones regardless of direction; while
+  sorting is active manual drag & drop is disabled and copy/export follow the
+  current sort.
 - Serial output of every accepted code in addition to the web UI.
 - Optional **IR LED emitter**: connect an infrared emitting diode to D2
   (GPIO4). The `emit via IR LED` toggle is stored on the device (EEPROM, off
@@ -102,7 +108,7 @@ pio run -e d1_mini -t upload  # build and upload to the board
 | GET | `/` | UI page (setup portal or code list depending on mode) |
 | GET | `/networks` | scanned Wi-Fi networks (JSON) |
 | POST | `/connect` | connect to a network (`ssid`, `pass`) |
-| GET | `/codes` | received codes with comments (JSON); optional args `now` (browser epoch ms) and `tz` (UTC offset minutes) sync the device clock |
+| GET | `/codes` | received codes with comments (JSON); optional args `now` (browser epoch ms) and `tz` (UTC offset minutes) sync the device clock; optional `sort` (`date` / `comment` / `repeats`) with `dir` (`1` asc, `-1` desc) reorders the response |
 | POST | `/comment` | save a comment for one code (`t`, `c`) |
 | POST | `/delete` | delete one code entry (`t`) |
 | POST | `/emit` | re-transmit a stored code via the IR LED (`t`); requires the emitter toggle to be on |
@@ -110,7 +116,7 @@ pio run -e d1_mini -t upload  # build and upload to the board
 | GET/POST | `/settings` | read or change toggles (POST args `accept=1` / `0`, `dedup=1` / `0`, `emit=1` / `0`; the emitter flag is persisted in EEPROM) |
 | POST | `/clear` | clear the whole list and all comments |
 | POST | `/clear-uncommented` | delete all entries without comments (commented ones are kept); response carries `kept`/`removed` counts |
-| GET | `/export` | download the list as a markdown table (`ir-codes.md`) |
+| GET | `/export` | download the list as a markdown table (`ir-codes.md`); honors the same `sort` / `dir` args as `/codes` |
 | GET | `/wifi/reset` | erase Wi-Fi settings and reboot into portal mode |
 
 ## Configuration
